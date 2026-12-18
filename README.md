@@ -1,0 +1,36 @@
+# MamaBots
+
+Background voice control for Windows, in Rust. A tray icon sits in the notification area (near the clock). Voice commands make little cursor characters fly out of it.
+
+## Animations
+- Pink cursors fly from the tray icon to the screen center when an app opens.
+- Yellow cursors drop out of the taskbar on shutdown, restart, sleep, or lock.
+- Green cursors orbit the tray icon every time a phrase is heard.
+
+## Motion blur
+Fast-moving cursors leave fading ghost trails, so quick launches look smooth instead of jumpy.
+
+## Voice commands
+- "shut down my computer", "restart my computer", "cancel shutdown"
+- "lock my computer", "go to sleep"
+- "open Chrome", "open Chrome and Firefox", "open Chrome, open Firefox"
+- "tag CapCut as cut" (then "open cut" works)
+- "scan apps", "start with windows", "don't start with windows"
+- "stop listening" (or tray right-click > Exit)
+
+## Build
+1. Install Rust from https://rustup.rs
+2. `cargo build --release`
+3. Run `target\release\mamabots.exe` and allow app scanning.
+4. Turn on Windows speech recognition (Settings > Time & language > Speech).
+5. If the icon is hidden, open the taskbar "^" overflow and drag MamaBots out so it stays visible.
+
+## Files (%APPDATA%\MamaBots)
+- `config.json`: scanned apps and your tags. Editable.
+- `log.txt`: what was heard and done.
+- `mamabots.lock`: stops duplicate copies.
+
+## Limits
+- A fully asleep PC cannot hear the microphone, so software cannot wake it by voice. Press a key or move the mouse first.
+- Uses Windows' offline speech engine. Private and free, but less accurate than cloud speech.
+- Animations use GPU-composited layered windows (handled by Windows and your Intel Arc driver). The per-frame CPU cost is tiny.
