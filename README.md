@@ -18,6 +18,14 @@ Fast-moving cursors leave fading ghost trails, so quick launches look smooth ins
 - "scan apps", "start with windows", "don't start with windows"
 - "stop listening" (or tray right-click > Exit)
 
+## Download (ready-made builds)
+Go to the GitHub repo's **Releases** page and download:
+- `MamaBots-Setup.exe`: installer (Start Menu entry, uninstaller, optional autostart)
+- `MamaBots-portable.zip`: no install, just run `mamabots.exe`
+
+Every push to `main` also creates a build under the **Actions** tab (artifact `MamaBots-windows`).
+Windows SmartScreen may warn about an unsigned app: click "More info" > "Run anyway".
+
 ## Build
 1. Install Rust from https://rustup.rs
 2. `cargo build --release`
