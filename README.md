@@ -26,6 +26,9 @@ Go to the GitHub repo's **Releases** page and download:
 Every push to `main` also creates a build under the **Actions** tab (artifact `MamaBots-windows`).
 Windows SmartScreen may warn about an unsigned app: click "More info" > "Run anyway".
 
+## How opening works
+MamaBots finds the real button with Windows UI Automation: first the taskbar, then the desktop, then the Start menu. The swarm flies to that exact spot and a real mouse click happens there. If an app is not found anywhere, MamaBots saves a screenshot in %APPDATA%\MamaBots\screens and does not click at random.
+
 ## How to use
 English only. Commands: "open Chrome", "open YouTube and Chrome", "close this", "close Chrome", "open this" (double-clicks what is under the mouse), "shut down", "go to sleep", "lock computer", "stop listening".
 Just talk. Say "Mama, open chrome", "mama open youtube and chrome", "mama shut down".

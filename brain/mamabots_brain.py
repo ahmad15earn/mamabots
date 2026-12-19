@@ -3,6 +3,7 @@
 microphone -> voice segments -> faster-whisper (English model) -> command grammar -> action.
 Animations go to the Rust overlay over localhost. Settings come from settings.json (dashboard).
 """
+import contextlib
 import ctypes
 import difflib
 import json
@@ -298,38 +299,142 @@ def split_targets(text):
     return out
 
 
-def open_steps(names, cfg):
-    steps = []
-    for name in names:
-        web = WEB.get(name) or cfg.get("aliases", {}).get(name, "")
-        if isinstance(web, str) and web.startswith("http"):
-            steps.append(("web", web, None))
-            continue
-        button = find_taskbar_button(name)
-        if button is not None:
-            r = button.BoundingRectangle
-            steps.append(("button", button, ((r.left + r.right) // 2, (r.top + r.bottom) // 2)))
-            continue
-        path = resolve(name, cfg)
-        if path:
-            steps.append(("path", path, None))
-        else:
-            log(f"not found: {name}")
-    return steps
+def uia_roots(classes):
+    import uiautomation as auto
+    roots = []
+    for cls in classes:
+        w = auto.WindowControl(searchDepth=1, ClassName=cls)
+        if w.Exists(0, 0):
+            roots.append(w)
+    return roots
 
 
-def run_steps(steps, overlay):
-    """One swarm per app, one after another: fly to the icon, real click, ripple, next."""
-    for kind, obj, point in steps:
+def uia_find(roots, words=None, exact=None, kinds=("ButtonControl", "ListItemControl"), max_depth=9):
+    """Breadth-first search of the accessibility tree. Returns a control with a real on-screen rectangle."""
+    queue_ = [(r, 0) for r in roots]
+    while queue_:
+        ctrl, depth = queue_.pop(0)
+        if depth > max_depth:
+            continue
+        for child in ctrl.GetChildren():
+            if child.ControlTypeName in kinds:
+                name = norm(child.Name or "")
+                if exact is not None:
+                    ok = name == exact
+                else:
+                    ok = bool(words) and all(w in name.split() for w in words)
+                if ok:
+                    r = child.BoundingRectangle
+                    if r.right > r.left and r.bottom > r.top:
+                        return child
+            queue_.append((child, depth + 1))
+    return None
+
+
+def center(ctrl):
+    r = ctrl.BoundingRectangle
+    return ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+
+
+def plan_open(name, cfg):
+    """Find where the app really is on screen. Returns a plan, or None if nothing was found."""
+    words = norm(name).split()
+    url = WEB.get(name) or cfg.get("aliases", {}).get(name, "")
+    is_web = isinstance(url, str) and url.startswith("http")
+    path = None if is_web else resolve(name, cfg)
+    try:
+        import uiautomation  # noqa: F401
+    except ImportError:
+        return {"kind": "path", "name": name, "path": path, "point": None, "obj": url} if (path or is_web) else None
+
+    tray = uia_roots(["Shell_TrayWnd"])
+    if is_web:
+        for browser in ("chrome", "edge", "firefox"):  # the browser you already have open
+            b = uia_find(tray, words=[browser])
+            if b:
+                return {"kind": "web", "name": name, "point": center(b), "obj": url}
+        return {"kind": "web", "name": name, "point": None, "obj": url}
+
+    b = uia_find(tray, words=words)                       # pinned or running: taskbar button
+    if b:
+        return {"kind": "click", "name": name, "point": center(b), "double": False, "path": path}
+    d = uia_find(uia_roots(["Progman", "WorkerW"]), words=words,
+                 kinds=("ListItemControl", "ButtonControl", "TextControl"))  # desktop icon
+    if d:
+        return {"kind": "click", "name": name, "point": center(d), "double": True, "path": path}
+    s = uia_find(tray, exact="start", kinds=("ButtonControl",))  # Start button: search and launch
+    if s and path:
+        return {"kind": "search", "name": name, "point": center(s), "path": path}
+    if path:
+        return {"kind": "path", "name": name, "point": None, "path": path}
+    return None
+
+
+def window_seen(name):
+    words = norm(name).split()
+    return any(all(w in norm(title).split() for w in words) for _, title in window_titles())
+
+
+def save_screenshot(tag):
+    """Keeps a screenshot of what MamaBots saw when it could not find an app. Helps to diagnose."""
+    try:
+        from PIL import ImageGrab
+        folder = DATA / "screens"
+        folder.mkdir(exist_ok=True)
+        out = folder / f"{time.strftime('%H%M%S')}_{norm(tag).replace(' ', '_')}.png"
+        ImageGrab.grab().save(out)
+        log(f"screenshot saved: {out}")
+    except Exception as e:
+        log(f"screenshot failed: {e}")
+
+
+def run_plan(plan, overlay):
+    kind, name, path, point = plan["kind"], plan["name"], plan.get("path"), plan.get("point")
+    if kind == "path":
+        launch("path", path)
+        return
+    if kind == "web":
         if point:
             overlay.send(f"open {point[0]} {point[1]}")
             time.sleep(1.0)
             real_click(*point)
+        webbrowser.open(plan["obj"])
+        log(f"opened web: {plan['obj']}")
+        return
+    overlay.send(f"open {point[0]} {point[1]}")  # swarm flies to the real target
+    time.sleep(1.0)
+    if kind == "search":
+        real_click(*point)                       # really click Start
+        time.sleep(0.9)
+        import uiautomation as auto
+        auto.SendKeys(name + "{Enter}", interval=0.03)
+    else:
+        real_click(*point, double=plan.get("double", False))
+    time.sleep(3.0)
+    if not window_seen(name):
+        if path:
+            log(f"not confirmed, starting by path: {name}")
+            launch("path", path)
         else:
-            overlay.send("open -1 -1")
-            time.sleep(0.9)
-            launch(kind, obj)
-        time.sleep(0.4)
+            log(f"not confirmed: {name}")
+            save_screenshot(name)
+
+
+def run_plans(names, cfg, overlay):
+    try:
+        import uiautomation as auto
+        init = auto.UIAutomationInitializerInThread()
+    except ImportError:
+        init = contextlib.nullcontext()
+    with init:
+        for name in names:
+            plan = plan_open(name, cfg)
+            if plan is None:
+                log(f"not found: {name}")
+                save_screenshot(name)
+                continue
+            run_plan(plan, overlay)
+            time.sleep(0.3)
 
 
 def handle(text, cfg, overlay):
@@ -396,9 +501,9 @@ def handle(text, cfg, overlay):
         time.sleep(1.0)
         real_click(x, y, double=True)
         return True
-    steps = open_steps(split_targets(rest), cfg)
-    if steps:
-        threading.Thread(target=run_steps, args=(steps, overlay), daemon=True).start()
+    names = split_targets(rest)
+    if names:
+        threading.Thread(target=run_plans, args=(names, cfg, overlay), daemon=True).start()
     return True
 
 
