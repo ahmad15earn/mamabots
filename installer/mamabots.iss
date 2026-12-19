@@ -24,6 +24,7 @@ Name: "autostart"; Description: "Start MamaBots when I sign in to Windows"; Flag
 
 [Files]
 Source: "..\target\release\mamabots.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\brain_out\mamabots_brain.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
 [Icons]

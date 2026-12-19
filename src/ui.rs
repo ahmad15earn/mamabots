@@ -1,5 +1,12 @@
 // Tray icon + swarm animation. Raw Win32 calls, no extra crates.
-use crate::Fx;
+/// Events the Python brain sends over localhost.
+#[derive(Clone, Copy)]
+pub enum Fx {
+    Open(f32, f32), // screen point to click; negative = screen center
+    Power,
+    Listen,
+    Quit,
+}
 use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
 use std::ffi::c_void;
@@ -7,6 +14,7 @@ use std::mem::size_of;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
+use crate::settings::{self, Settings};
 
 type H = *mut c_void;
 
@@ -27,7 +35,8 @@ const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const ULW_ALPHA: u32 = 2;
 const SPR: i32 = 16; // cursor size in pixels, about a normal mouse pointer
-const N: usize = 6; // cursors per character
+const N: usize = 12; // max cursors per character; the dashboard sets the real count
+const ID_DASH: usize = 1002;
 const TRAIL: i32 = 48; // window size, leaves room for motion-blur ghosts
 const HIST: usize = 5; // past positions kept per cursor
 const RIPPLE: i32 = 96; // click ripple window size
@@ -101,12 +110,15 @@ struct Path { sx: f32, sy: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, ex: f32,
 struct P { hwnd: H, group: usize, x: f32, y: f32, vx: f32, vy: f32, phase: f32, age: f32, life: f32, alive: bool, hist: Vec<(f32, f32)>, side: f32, shown: bool, path: Path, dc: H, bits: *mut u32 }
 
 pub struct Ui {
-    rx: Receiver<String>,
-    handler: Box<dyn FnMut(&str) -> (bool, Option<Fx>)>,
+    rx: Receiver<Fx>,
     main: H,
     sprites: [Vec<u32>; 3], // pink, yellow, green pixels
-    pending: Vec<(f32, Vec<String>)>, // app launches waiting for the swarm to arrive
+    tray_ok: bool, // true when the real tray icon position is known
     screen: (f32, f32),
+    target: Option<(f32, f32)>,
+    settings: Settings,
+    settings_mtime: Option<std::time::SystemTime>,
+    last_check: f32,
     ripple: H,
     ripple_dc: H,
     ripple_bits: *mut u32,
@@ -138,6 +150,29 @@ fn load(bytes: &[u8]) -> Vec<u32> {
 fn bez(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
     let u = 1.0 - t;
     u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+}
+
+fn recolor(px: &[u32], rgb: [u8; 3]) -> Vec<u32> {
+    px.iter()
+        .map(|&p| {
+            if p >> 24 == 0 {
+                return 0;
+            }
+            let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+            if (r + g + b) / 3 < 60 {
+                return p; // dark eyes and smile stay dark
+            }
+            0xFF00_0000 | (rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32
+        })
+        .collect()
+}
+
+fn make_sprites(s: &Settings) -> [Vec<u32>; 3] {
+    [
+        recolor(&load(include_bytes!("../assets/pink_16.bin")), s.pink_rgb),
+        recolor(&load(include_bytes!("../assets/yellow_16.bin")), s.yellow_rgb),
+        recolor(&load(include_bytes!("../assets/green_16.bin")), s.green_rgb),
+    ]
 }
 
 unsafe fn make_dib(dc: H, cw: i32, ch: i32, px: &[u32]) -> H {
@@ -187,13 +222,13 @@ fn make_nid(hwnd: H, icon: H) -> Nid {
 }
 
 /// Where the tray icon sits on screen (falls back to bottom-right corner).
-unsafe fn tray_center(main: H) -> (f32, f32) {
+unsafe fn tray_center(main: H) -> (f32, f32, bool) {
     let id = NidIdent { size: size_of::<NidIdent>() as u32, hwnd: main, uid: 1, guid: Guid { a: 0, b: 0, c: 0, d: [0; 8]} };
     let mut rc = Rc::default();
     if Shell_NotifyIconGetRect(&id, &mut rc) == 0 {
-        return (((rc.l + rc.r) / 2) as f32, ((rc.t + rc.b) / 2) as f32);
+        return (((rc.l + rc.r) / 2) as f32, ((rc.t + rc.b) / 2) as f32, true);
     }
-    (GetSystemMetrics(0) as f32 - 30.0, GetSystemMetrics(1) as f32 - 20.0)
+    (GetSystemMetrics(0) as f32 - 30.0, GetSystemMetrics(1) as f32 - 20.0, false)
 }
 
 unsafe fn blank_dib(dc: H, cw: i32, ch: i32, bits: *mut *mut c_void) -> H {
@@ -259,11 +294,19 @@ unsafe fn render(p: &mut P, sprite: &[u32], alpha: f32, blur: f32, scale: f32) {
     UpdateLayeredWindow(p.hwnd, null_mut(), &pos, &sz, p.dc, &src, 0, &b, ULW_ALPHA);
 }
 
+fn open_dashboard() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--dashboard").spawn();
+    }
+}
+
 unsafe fn show_menu(h: H) {
     let mut p = Pt { x: 0, y: 0 };
     GetCursorPos(&mut p);
     let m = CreatePopupMenu();
     let text = w("Exit MamaBots");
+    let dash = w("Open dashboard");
+    AppendMenuW(m, 0, ID_DASH, dash.as_ptr());
     AppendMenuW(m, 0, ID_EXIT, text.as_ptr());
     SetForegroundWindow(h);
     TrackPopupMenu(m, 2, p.x, p.y, 0, h, null());
@@ -291,6 +334,8 @@ extern "system" fn wndproc(h: H, m: u32, wp: usize, lp: isize) -> isize {
             WM_COMMAND => {
                 if (wp & 0xFFFF) == ID_EXIT {
                     PostQuitMessage(0);
+                } else if (wp & 0xFFFF) == ID_DASH {
+                    open_dashboard();
                 }
                 0
             }
@@ -312,6 +357,7 @@ impl Ui {
             let c = RIPPLE as f32 / 2.0;
             let r = 6.0 + 30.0 * t;
             let fade = (1.0 - t).max(0.0);
+            let [rr, gg, bb] = self.settings.pink_rgb.map(|v| v as u32);
             for y in 0..RIPPLE {
                 for x in 0..RIPPLE {
                     let dx = x as f32 + 0.5 - c;
@@ -321,7 +367,7 @@ impl Ui {
                     if k > 0.0 {
                         let a = (255.0 * k) as u32;
                         // premultiplied pink (255, 111, 181)
-                        buf[(y * RIPPLE + x) as usize] = (a << 24) | (a << 16) | ((111 * a / 255) << 8) | (181 * a / 255);
+                        buf[(y * RIPPLE + x) as usize] = (a << 24) | (rr * a / 255) << 16 | (gg * a / 255) << 8 | (bb * a / 255);
                     }
                 }
             }
@@ -337,16 +383,31 @@ impl Ui {
     /// Returns when the lead pink pointer clicks (0 for other groups).
     fn spawn(&mut self, g: usize) -> f32 {
         unsafe {
-            self.origin = tray_center(self.main);
+            let (tx0, ty0, ok) = tray_center(self.main);
+            self.origin = (tx0, ty0);
+            self.tray_ok = ok;
             let sw = GetSystemMetrics(0) as f32;
             let sh = GetSystemMetrics(1) as f32;
             self.center = (sw / 2.0, sh / 2.0);
             self.screen = (sw, sh);
         }
+        let (gx, gy) = self.target.unwrap_or(self.center);
         let mut lead_click = 0.0f32;
+        let cnt = match g {
+            0 => self.settings.pink_count,
+            1 => self.settings.yellow_count,
+            _ => self.settings.green_count,
+        }
+        .clamp(1, N as u32) as usize;
         let mut i = 0usize;
         for p in self.parts.iter_mut().filter(|p| p.group == g) {
-            let a = i as f32 / N as f32 * TAU;
+            if i >= cnt {
+                p.alive = false;
+                unsafe { ShowWindow(p.hwnd, SW_HIDE) };
+                i += 1;
+                continue;
+            }
+            let a = i as f32 / cnt as f32 * TAU;
             p.phase = a;
             p.hist.clear();
             p.alive = true;
@@ -355,8 +416,8 @@ impl Ui {
             unsafe { ShowWindow(p.hwnd, SW_SHOWNOACTIVATE) };
             if g == 0 {
                 let (sx, sy) = (self.screen.0 / 2.0 + p.side, self.screen.1 - 2.0);
-                let ex = self.center.0 + (i as f32 - 2.5) * 10.0;
-                let ey = self.center.1 + (i as f32 * 0.7).sin() * 12.0;
+                let ex = gx + (i as f32 - 2.5) * 6.0;
+                let ey = gy + (i as f32 * 0.7).sin() * 4.0;
                 let (dx, dy) = (ex - sx, ey - sy);
                 let d = (dx * dx + dy * dy).sqrt().max(1.0);
                 // Fitts-style timing: longer trips take longer, but stay in a calm range
@@ -387,8 +448,13 @@ impl Ui {
             } else {
                 let a2 = a;
                 p.life = if g == 1 { 1.6 } else { 0.9 };
-                p.x = self.origin.0;
-                p.y = self.origin.1;
+                if g == 1 && !self.tray_ok {
+                    p.x = self.screen.0 / 2.0;
+                    p.y = self.screen.1 - 30.0;
+                } else {
+                    p.x = self.origin.0;
+                    p.y = self.origin.1;
+                }
                 p.vx = a2.cos() * 200.0;
                 p.vy = a2.sin() * 200.0;
             }
@@ -398,32 +464,54 @@ impl Ui {
     }
 
     /// Called every 16 ms by the timer. Handles new commands and moves the swarm.
+    /// Re-read settings.json about once a second; rebuild sprites only when colors change.
+    fn reload_settings(&mut self, real_dt: f32) {
+        self.last_check += real_dt;
+        if self.last_check < 1.0 {
+            return;
+        }
+        self.last_check = 0.0;
+        let m = settings::mtime();
+        if m != self.settings_mtime {
+            self.settings_mtime = m;
+            let s = settings::load();
+            if s.pink_rgb != self.settings.pink_rgb
+                || s.yellow_rgb != self.settings.yellow_rgb
+                || s.green_rgb != self.settings.green_rgb
+            {
+                self.sprites = make_sprites(&s);
+            }
+            self.settings = s;
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().min(0.05);
+        let real_dt = (now - self.last).as_secs_f32();
+        let dt = real_dt.min(0.05);
         self.last = now;
+        self.reload_settings(real_dt);
+        let dt = dt * self.settings.speed.clamp(0.25, 3.0);
 
         let mut keep = true;
-        while let Ok(line) = self.rx.try_recv() {
-            self.spawn(2); // green: every heard phrase
-            let (k, fx) = (self.handler)(&line);
-            match fx {
-                Some(Fx::Open(paths)) => {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Fx::Open(x, y) => {
+                    // the pink swarm flies to the click point; Python presses the button or launches the app
+                    self.target = if x >= 0.0 { Some((x, y)) } else { None };
                     let click_at = self.spawn(0);
-                    self.pending.push((click_at, paths)); // launch when the lead pointer clicks
-                    self.ripple_wait = click_at;
-                    self.ripple_pos = (self.center.0 - 25.0, self.center.1); // lead pointer's end point
+                    self.ripple_wait = if self.settings.ripple { click_at } else { 0.0 };
+                    self.ripple_pos = self.target.unwrap_or(self.center);
                 }
-                Some(Fx::Power) => {
+                Fx::Power => {
                     self.spawn(1);
                 }
-                Some(Fx::Listen) => {
-                    self.spawn(2);
+                Fx::Listen => {
+                    if self.tray_ok {
+                        self.spawn(2);
+                    }
                 }
-                None => {}
-            }
-            if !k {
-                keep = false;
+                Fx::Quit => keep = false,
             }
         }
 
@@ -443,21 +531,7 @@ impl Ui {
             }
         }
 
-        let mut due: Vec<String> = Vec::new();
-        self.pending.retain_mut(|(t, paths)| {
-            *t -= dt;
-            if *t <= 0.0 {
-                due.extend(paths.drain(..));
-                false
-            } else {
-                true
-            }
-        });
-        for path in due {
-            crate::launch(&path);
-        }
-
-        let (ox, oy) = self.origin;
+        let (ox, oy) = if self.tray_ok { self.origin } else { (self.screen.0 / 2.0, self.screen.1 - 30.0) };
         let (cx, cy) = self.center;
         let sprites = &self.sprites;
         for p in self.parts.iter_mut().filter(|p| p.alive) {
@@ -501,8 +575,7 @@ impl Ui {
                 let (tx, ty) = if g == 1 {
                     (ox + p.phase.cos() * 140.0, oy + p.age * 260.0)
                 } else {
-                    let a = p.phase + p.age * 7.0;
-                    (ox + 70.0 * a.cos(), oy + 70.0 * a.sin())
+                    (ox + 4.0 * (p.age * 12.0).sin(), oy - 10.0 * p.age)
                 };
                 let (stiff, damp) = (60.0f32, 12.0f32);
                 p.vx += (stiff * (tx - p.x) - damp * p.vx) * dt;
@@ -514,8 +587,12 @@ impl Ui {
             }
             // Motion blur: the faster the cursor, the longer its ghost trail.
             let speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
-            let blur = ((speed - 80.0) / 400.0).clamp(0.0, 1.0);
-            unsafe { render(p, &sprites[g], alpha, blur, scale) };
+            let blur = if self.settings.motion_blur {
+                (((speed - 80.0) / 400.0).clamp(0.0, 1.0) * self.settings.blur_strength).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            unsafe { render(p, &sprites[g], alpha, blur, scale * self.settings.cursor_scale) };
         }
         let _ = (cx, cy);
         if !keep {
@@ -525,7 +602,7 @@ impl Ui {
 }
 
 /// Runs the tray icon and animation on this thread until exit.
-pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<Fx>)>) {
+pub fn run(rx: Receiver<Fx>) {
     unsafe {
         // Per-monitor DPI aware (-4): sharp icon and correct swarm positions on scaled screens.
         SetProcessDpiAwarenessContext(-4);
@@ -537,11 +614,8 @@ pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<F
 
         let sdc = GetDC(null_mut());
         let icon = make_icon(sdc);
-        let sprites = [
-            load(include_bytes!("../assets/pink_16.bin")),
-            load(include_bytes!("../assets/yellow_16.bin")),
-            load(include_bytes!("../assets/green_16.bin")),
-        ];
+        let start = settings::load();
+        let sprites = make_sprites(&start);
 
         let mut parts = Vec::new();
         for g in 0..3usize {
@@ -584,11 +658,14 @@ pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<F
         UI.with(|u| {
             *u.borrow_mut() = Some(Ui {
                 rx,
-                handler,
                 main,
                 sprites,
-                pending: Vec::new(),
+                tray_ok: false,
                 screen: (0.0, 0.0),
+                target: None,
+                settings: start,
+                settings_mtime: settings::mtime(),
+                last_check: 0.0,
                 ripple,
                 ripple_dc,
                 ripple_bits: rbits as *mut u32,

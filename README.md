@@ -26,6 +26,24 @@ Go to the GitHub repo's **Releases** page and download:
 Every push to `main` also creates a build under the **Actions** tab (artifact `MamaBots-windows`).
 Windows SmartScreen may warn about an unsigned app: click "More info" > "Run anyway".
 
+## How to use
+Just talk. Say "Mama, open chrome", "mama open youtube and chrome", "mama shut down".
+MamaBots is always listening and never talks back. No Ctrl tricks needed.
+Open the dashboard from the tray icon (right-click > Open dashboard) to change colors, size, speed, counts, and listening options.
+The first start downloads the speech model (about 500 MB for small, once). Settings live in %APPDATA%\MamaBots\settings.json.
+
+## Python brain (source version)
+The voice logic runs in `brain/mamabots_brain.py`. It needs Python 3.10 or newer from python.org.
+Tick "Add python.exe to PATH" during install. No extra packages are needed.
+The Rust app starts it automatically and stops it when you exit.
+
+Voice examples: "open chrome", "open chrome and youtube", "chrome khulo", "tag CapCut as cut",
+"what time is it", "scan apps", "start with windows", "shut down my computer", "stop listening".
+Logs: `%APPDATA%\MamaBots\log.txt` shows what was heard, what was matched, and what was opened.
+
+Optional, for clicking the real taskbar icon: `py -m pip install uiautomation`.
+Without it, MamaBots still opens apps, just without moving to the taskbar icon.
+
 ## Build
 1. Install Rust from https://rustup.rs
 2. `cargo build --release`
