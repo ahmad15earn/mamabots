@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
-mod ui;
-mod settings;
 mod dashboard;
+mod settings;
+mod ui;
 
 use std::ffi::c_void;
 use std::fs;
@@ -28,35 +28,19 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn data_dir() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    let d = PathBuf::from(base).join("MamaBots");
-    let _ = fs::create_dir_all(&d);
-    d
+    settings::dir()
 }
 
-/// Only one copy may run. A stale lock from a crash is ignored.
+/// One agent at a time. A stale lock from a crash is ignored.
 fn claim_lock(dir: &Path) -> bool {
-    let lock = dir.join("mamabots.lock");
-    if let Ok(pid) = fs::read_to_string(&lock) {
-        let pid = pid.trim().to_string();
-        if !pid.is_empty() {
-            let filter = format!("PID eq {pid}");
-            let out = Command::new("tasklist")
-                .args(["/FI", filter.as_str(), "/NH"])
-                .creation_flags(NO_WINDOW)
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            if out.contains(pid.as_str()) {
-                return false;
-            }
-        }
+    if settings::agent_pid().is_some() {
+        return false;
     }
-    fs::write(&lock, std::process::id().to_string()).is_ok()
+    fs::write(dir.join("mamabots.lock"), std::process::id().to_string()).is_ok()
 }
 
-/// Start the Python brain (pythonw first, then the py launcher).
-fn start_brain(brain: &Path, exe: &Path) -> Option<Child> {
+/// Start the Python brain: the bundled exe first, then Python from source.
+fn start_brain(brain_py: &Path, exe: &Path) -> Option<Child> {
     let bundled = exe.parent().unwrap_or(Path::new(".")).join("mamabots_brain.exe");
     if bundled.exists() {
         if let Ok(child) = Command::new(&bundled).env("MAMABOTS_EXE", exe).creation_flags(NO_WINDOW).spawn() {
@@ -67,7 +51,7 @@ fn start_brain(brain: &Path, exe: &Path) -> Option<Child> {
     for (prog, pre) in attempts {
         let mut cmd = Command::new(prog);
         cmd.args(pre)
-            .arg(brain)
+            .arg(brain_py)
             .env("MAMABOTS_EXE", exe)
             .creation_flags(NO_WINDOW);
         if let Ok(child) = cmd.spawn() {
@@ -81,17 +65,12 @@ fn num(p: Option<&&str>) -> f32 {
     p.and_then(|s| s.parse().ok()).unwrap_or(-1.0)
 }
 
-fn main() {
-    if std::env::args().any(|a| a == "--dashboard") {
-        dashboard::run();
-        return;
-    }
+/// The background agent: tray icon, swarm overlay, and the Python brain.
+fn agent() {
     let dir = data_dir();
     if !claim_lock(&dir) {
         return;
     }
-
-    // Localhost server: the Python brain connects here and sends one event per line.
     let listener = match TcpListener::bind(("127.0.0.1", PORT)) {
         Ok(l) => l,
         Err(_) => {
@@ -116,28 +95,43 @@ fn main() {
                 }
             }
         }
-        let _ = tx.send(Fx::Quit); // brain closed the connection
+        let _ = tx.send(Fx::Quit);
     });
 
     let exe = std::env::current_exe().unwrap_or_default();
-    let brain = exe
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("brain")
-        .join("mamabots_brain.py");
-    let mut child = start_brain(&brain, &exe);
+    let brain_py = exe.parent().unwrap_or(Path::new(".")).join("brain").join("mamabots_brain.py");
+    let mut child = start_brain(&brain_py, &exe);
     if child.is_none() {
-        let msg = wide("MamaBots needs Python 3. Install it from python.org, tick 'Add python.exe to PATH', then start MamaBots again.");
+        let msg = wide("MamaBots needs Python 3 or the bundled brain. Reinstall MamaBots or install Python from python.org.");
         let cap = wide("MamaBots");
         unsafe {
             MessageBoxW(std::ptr::null_mut(), msg.as_ptr(), cap.as_ptr(), 0x10);
         }
     }
 
-    ui::run(rx); // blocks: animations + tray icon until Quit
+    ui::run(rx);
 
     if let Some(c) = child.as_mut() {
         let _ = c.kill();
     }
     let _ = fs::remove_file(dir.join("mamabots.lock"));
+}
+
+/// Make sure the agent runs, so the app works as soon as its window opens.
+fn ensure_agent() {
+    if settings::agent_pid().is_some() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg("--agent").creation_flags(NO_WINDOW).spawn();
+    }
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--agent") {
+        agent();
+    } else {
+        ensure_agent();
+        dashboard::run();
+    }
 }

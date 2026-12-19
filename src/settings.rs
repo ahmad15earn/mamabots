@@ -3,7 +3,15 @@ use serde::{Deserialize, Serialize};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::ffi::c_void;
 use std::time::SystemTime;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn GetExitCodeProcess(h: *mut c_void, code: *mut u32) -> i32;
+    fn CloseHandle(h: *mut c_void) -> i32;
+}
 
 const NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -86,6 +94,35 @@ pub fn set_autostart(on: bool) {
     } else {
         let _ = Command::new("reg")
             .args(["delete", RUN_KEY, "/v", "MamaBots", "/f"])
+            .creation_flags(NO_WINDOW)
+            .status();
+    }
+}
+
+/// True if the process is still running (no window, no extra process spawned).
+pub fn process_alive(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == 259 // STILL_ACTIVE
+    }
+}
+
+/// PID of the running agent (background process), if any.
+pub fn agent_pid() -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(dir().join("mamabots.lock")).ok()?.trim().parse().ok()?;
+    if process_alive(pid) { Some(pid) } else { None }
+}
+
+pub fn stop_agent() {
+    if let Some(pid) = agent_pid() {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
             .creation_flags(NO_WINDOW)
             .status();
     }

@@ -26,6 +26,11 @@ Go to the GitHub repo's **Releases** page and download:
 Every push to `main` also creates a build under the **Actions** tab (artifact `MamaBots-windows`).
 Windows SmartScreen may warn about an unsigned app: click "More info" > "Run anyway".
 
+## Install and pin
+1. Run the installer, or unzip the portable version and run `mamabots.exe`.
+2. The MamaBots window opens with its icon. Right-click the icon on the taskbar and choose "Pin to taskbar".
+3. Closing the window keeps MamaBots listening in the background (tray icon). "Quit" in the window stops it.
+
 ## How opening works
 MamaBots finds the real button with Windows UI Automation: first the taskbar, then the desktop, then the Start menu. The swarm flies to that exact spot and a real mouse click happens there. If an app is not found anywhere, MamaBots saves a screenshot in %APPDATA%\MamaBots\screens and does not click at random.
 
