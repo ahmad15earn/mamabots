@@ -17,9 +17,9 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "MamaBots";
 
 /// Which character animation to play.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Fx {
-    Open,
+    Open(Vec<String>),
     Power,
     Listen,
 }
@@ -177,7 +177,7 @@ fn find(q: &str, cfg: &Config) -> Option<String> {
     best.map(|(_, p)| p)
 }
 
-fn launch(path: &str) {
+pub(crate) fn launch(path: &str) {
     let _ = Command::new("explorer").arg(path).creation_flags(NO_WINDOW).spawn();
 }
 
@@ -252,6 +252,7 @@ fn handle(line: &str, cfg: &mut Config, cfg_path: &Path) -> (bool, Option<Fx>) {
         }
     } else if let Some((_, rest)) = t.split_once("open ") {
         // "open chrome and firefox", "open chrome, open firefox"
+        let mut paths: Vec<String> = Vec::new();
         for part in rest.split(',').flat_map(|s| s.split(" and ")) {
             let name = part.trim().trim_start_matches("open ").trim();
             if name.is_empty() {
@@ -260,11 +261,13 @@ fn handle(line: &str, cfg: &mut Config, cfg_path: &Path) -> (bool, Option<Fx>) {
             match find(name, cfg) {
                 Some(p) => {
                     log(&format!("open {name}"));
-                    launch(&p);
-                    fx = Some(Fx::Open);
+                    paths.push(p);
                 }
                 None => log(&format!("not found: {name}")),
             }
+        }
+        if !paths.is_empty() {
+            fx = Some(Fx::Open(paths));
         }
     } else {
         log(&format!("unknown: {t}"));

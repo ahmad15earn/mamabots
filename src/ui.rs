@@ -1,7 +1,7 @@
 // Tray icon + swarm animation. Raw Win32 calls, no extra crates.
 use crate::Fx;
 use std::cell::RefCell;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
@@ -26,12 +26,9 @@ const WS_EX_FLAGS: u32 = 0x0008_0000 | 0x8 | 0x80 | 0x0800_0000 | 0x20; // layer
 const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const ULW_ALPHA: u32 = 2;
-const PINK: u32 = 0xFFFF_6FB5;
-const YELLOW: u32 = 0xFFFF_D84A;
-const GREEN: u32 = 0xFF3D_E04A;
-const SZ: i32 = 40;
+const SPR: i32 = 16; // cursor size in pixels, about a normal mouse pointer
 const N: usize = 6; // cursors per character
-const TRAIL: i32 = 96; // window size, leaves room for motion-blur ghosts
+const TRAIL: i32 = 48; // window size, leaves room for motion-blur ghosts
 const HIST: usize = 5; // past positions kept per cursor
 
 #[repr(C)] #[derive(Clone, Copy)] struct Pt { x: i32, y: i32 }
@@ -94,14 +91,20 @@ extern "system" {
     fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
 }
 
+/// A human-like pointer path: start, two bezier controls, end, timing.
+#[derive(Clone, Copy, Default)]
+struct Path { sx: f32, sy: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, ex: f32, ey: f32, delay: f32, dur: f32 }
+
 /// A cursor: one small layered window that flies on its own.
-struct P { hwnd: H, group: usize, x: f32, y: f32, vx: f32, vy: f32, phase: f32, age: f32, life: f32, alive: bool, hist: Vec<(f32, f32)>, dc: H, bits: *mut u32 }
+struct P { hwnd: H, group: usize, x: f32, y: f32, vx: f32, vy: f32, phase: f32, age: f32, life: f32, alive: bool, hist: Vec<(f32, f32)>, side: f32, shown: bool, path: Path, dc: H, bits: *mut u32 }
 
 pub struct Ui {
     rx: Receiver<String>,
     handler: Box<dyn FnMut(&str) -> (bool, Option<Fx>)>,
     main: H,
     sprites: [Vec<u32>; 3], // pink, yellow, green pixels
+    pending: Vec<(f32, Vec<String>)>, // app launches waiting for the swarm to arrive
+    screen: (f32, f32),
     parts: Vec<P>,
     origin: (f32, f32), // tray icon center
     center: (f32, f32), // screen center
@@ -116,43 +119,17 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn in_tri(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
-    let s = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| (p.0 - r.0) * (q.1 - r.1) - (q.0 - r.0) * (p.1 - r.1);
-    let p = (px, py);
-    let (d1, d2, d3) = (s(p, a, b), s(p, b, c), s(p, c, a));
-    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(neg && pos)
+/// Load baked BGRA pixels (asset files written from the reference image).
+fn load(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
-/// Smiley with a pointer arrow, drawn as 0xAARRGGBB pixels.
-fn sprite(size: i32, col: u32) -> Vec<u32> {
-    let mut v = vec![0u32; (size * size) as usize];
-    let c = size as f32 / 2.0;
-    let r = c * 0.66;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 + 0.5 - c;
-            let dy = y as f32 + 0.5 - c;
-            let mut p = 0u32;
-            if dx * dx + dy * dy <= r * r {
-                p = col;
-                let eye = |ex: f32| (dx - ex).powi(2) + (dy + r * 0.2).powi(2) < (r * 0.16).powi(2);
-                if eye(-r * 0.35) || eye(r * 0.35) {
-                    p = 0xFF20_2020;
-                }
-                let my = dy - (r * 0.45 - dx * dx / (r * 1.2));
-                if dx.abs() < r * 0.55 && my.abs() < r * 0.12 {
-                    p = 0xFF20_2020;
-                }
-            }
-            if in_tri(dx, dy, (-r * 1.25, -r * 1.25), (-r * 0.2, -r * 1.05), (-r * 1.05, -r * 0.2)) {
-                p = col;
-            }
-            v[(y * size + x) as usize] = p;
-        }
-    }
-    v
+fn bez(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let u = 1.0 - t;
+    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
 }
 
 unsafe fn make_dib(dc: H, cw: i32, ch: i32, px: &[u32]) -> H {
@@ -167,7 +144,7 @@ unsafe fn make_dib(dc: H, cw: i32, ch: i32, px: &[u32]) -> H {
 }
 
 unsafe fn make_icon(dc: H) -> H {
-    let color = make_dib(dc, 32, 32, &sprite(32, PINK));
+    let color = make_dib(dc, 32, 32, &load(include_bytes!("../assets/icon_32.bin")));
     let mask_bits = [0u8; 128];
     let mask = CreateBitmap(32, 32, 1, 1, mask_bits.as_ptr() as *const c_void);
     let info = IconInfo { icon: 1, xh: 0, yh: 0, mask, color };
@@ -219,20 +196,23 @@ unsafe fn blank_dib(dc: H, cw: i32, ch: i32, bits: *mut *mut c_void) -> H {
     CreateDIBSection(dc, &info, 0, bits, null_mut(), 0)
 }
 
-/// Alpha-composite a sprite into the premultiplied BGRA window buffer.
-fn stamp(buf: &mut [u32], sprite: &[u32], ox: i32, oy: i32, f: f32) {
+/// Alpha-composite a sprite into the premultiplied BGRA window buffer, scaled about its top-left (the tip).
+fn stamp(buf: &mut [u32], sprite: &[u32], ox: i32, oy: i32, scale: f32, f: f32) {
     let a = (255.0 * f.clamp(0.0, 1.0)) as u32;
     if a == 0 {
         return;
     }
     let inv = 255 - a;
-    for sy in 0..SZ {
-        for sx in 0..SZ {
-            let s = sprite[(sy * SZ + sx) as usize];
+    let size = (SPR as f32 * scale).round().max(1.0) as i32;
+    for dy in 0..size {
+        for dx in 0..size {
+            let sx = (((dx as f32 + 0.5) / scale) as i32).min(SPR - 1);
+            let sy = (((dy as f32 + 0.5) / scale) as i32).min(SPR - 1);
+            let s = sprite[(sy * SPR + sx) as usize];
             if s >> 24 == 0 {
                 continue;
             }
-            let (x, y) = (ox + sx, oy + sy);
+            let (x, y) = (ox + dx, oy + dy);
             if x < 0 || y < 0 || x >= TRAIL || y >= TRAIL {
                 continue;
             }
@@ -250,19 +230,19 @@ fn stamp(buf: &mut [u32], sprite: &[u32], ox: i32, oy: i32, f: f32) {
     }
 }
 
-/// Draw the cursor plus fading ghosts behind it (motion blur), then push the window.
-unsafe fn render(p: &mut P, sprite: &[u32], alpha: f32, blur: f32) {
+/// Draw the cursor (tip at the window center) plus fading ghosts, then push the window.
+unsafe fn render(p: &mut P, sprite: &[u32], alpha: f32, blur: f32, scale: f32) {
     let buf = std::slice::from_raw_parts_mut(p.bits, (TRAIL * TRAIL) as usize);
     buf.fill(0);
-    let half = TRAIL / 2 - SZ / 2;
+    let base = TRAIL / 2;
     let n = p.hist.len() as f32;
     if blur > 0.0 {
         for (i, &(hx, hy)) in p.hist.iter().enumerate() {
             let f = blur * alpha * 0.5 * (i as f32 + 1.0) / (n + 1.0);
-            stamp(buf, sprite, half + (hx - p.x) as i32, half + (hy - p.y) as i32, f);
+            stamp(buf, sprite, base + (hx - p.x) as i32, base + (hy - p.y) as i32, scale, f);
         }
     }
-    stamp(buf, sprite, half, half, alpha);
+    stamp(buf, sprite, base, base, scale, alpha);
 
     let pos = Pt { x: p.x as i32 - TRAIL / 2, y: p.y as i32 - TRAIL / 2 };
     let sz = Sz { cx: TRAIL, cy: TRAIL };
@@ -316,33 +296,69 @@ extern "system" fn wndproc(h: H, m: u32, wp: usize, lp: isize) -> isize {
 }
 
 impl Ui {
-    /// Launch one character's swarm from the tray icon.
-    fn spawn(&mut self, g: usize) {
+    /// Start one character's swarm. Pink pointers travel like a real mouse from the bottom of the
+    /// screen to a click point. Yellow and green start at the tray icon.
+    /// Returns when the lead pink pointer clicks (0 for other groups).
+    fn spawn(&mut self, g: usize) -> f32 {
         unsafe {
             self.origin = tray_center(self.main);
             let sw = GetSystemMetrics(0) as f32;
             let sh = GetSystemMetrics(1) as f32;
             self.center = (sw / 2.0, sh / 2.0);
-            let mut i = 0usize;
-            for p in self.parts.iter_mut().filter(|p| p.group == g) {
-                let a = i as f32 / N as f32 * TAU;
+            self.screen = (sw, sh);
+        }
+        let mut lead_click = 0.0f32;
+        let mut i = 0usize;
+        for p in self.parts.iter_mut().filter(|p| p.group == g) {
+            let a = i as f32 / N as f32 * TAU;
+            p.phase = a;
+            p.hist.clear();
+            p.alive = true;
+            p.age = 0.0;
+            p.shown = true;
+            unsafe { ShowWindow(p.hwnd, SW_SHOWNOACTIVATE) };
+            if g == 0 {
+                let (sx, sy) = (self.screen.0 / 2.0 + p.side, self.screen.1 - 2.0);
+                let ex = self.center.0 + (i as f32 - 2.5) * 10.0;
+                let ey = self.center.1 + (i as f32 * 0.7).sin() * 12.0;
+                let (dx, dy) = (ex - sx, ey - sy);
+                let d = (dx * dx + dy * dy).sqrt().max(1.0);
+                // Fitts-style timing: longer trips take longer, but stay in a calm range
+                let dur = (0.22 + 0.12 * (d / 60.0 + 1.0).log2()).clamp(0.35, 1.0);
+                // Perpendicular bulge gives the path a natural hand-drawn arc
+                let (px, py) = (-dy / d, dx / d);
+                let bulge = if i % 2 == 0 { 0.18 } else { -0.18 } * d;
+                p.path = Path {
+                    sx,
+                    sy,
+                    c1x: sx + dx * 0.3 + px * bulge,
+                    c1y: sy + dy * 0.3 + py * bulge,
+                    c2x: sx + dx * 0.75 + px * bulge * 0.4,
+                    c2y: sy + dy * 0.75 + py * bulge * 0.4,
+                    ex,
+                    ey,
+                    delay: i as f32 * 0.05,
+                    dur,
+                };
+                p.life = p.path.delay + dur + 0.9;
+                p.x = sx;
+                p.y = sy;
+                p.vx = 0.0;
+                p.vy = 0.0;
+                if i == 0 {
+                    lead_click = dur + 0.05;
+                }
+            } else {
+                let a2 = a;
+                p.life = if g == 1 { 1.6 } else { 0.9 };
                 p.x = self.origin.0;
                 p.y = self.origin.1;
-                p.vx = a.cos() * 200.0;
-                p.vy = a.sin() * 200.0;
-                p.phase = a;
-                p.age = 0.0;
-                p.life = match g {
-                    0 => 1.8,
-                    1 => 1.6,
-                    _ => 0.9,
-                };
-                p.alive = true;
-                p.hist.clear();
-                ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
-                i += 1;
+                p.vx = a2.cos() * 200.0;
+                p.vy = a2.sin() * 200.0;
             }
+            i += 1;
         }
+        lead_click
     }
 
     /// Called every 16 ms by the timer. Handles new commands and moves the swarm.
@@ -355,16 +371,36 @@ impl Ui {
         while let Ok(line) = self.rx.try_recv() {
             self.spawn(2); // green: every heard phrase
             let (k, fx) = (self.handler)(&line);
-            if let Some(f) = fx {
-                self.spawn(match f {
-                    Fx::Open => 0,
-                    Fx::Power => 1,
-                    Fx::Listen => 2,
-                });
+            match fx {
+                Some(Fx::Open(paths)) => {
+                    let click_at = self.spawn(0);
+                    self.pending.push((click_at, paths)); // launch when the lead pointer clicks
+                }
+                Some(Fx::Power) => {
+                    self.spawn(1);
+                }
+                Some(Fx::Listen) => {
+                    self.spawn(2);
+                }
+                None => {}
             }
             if !k {
                 keep = false;
             }
+        }
+
+        let mut due: Vec<String> = Vec::new();
+        self.pending.retain_mut(|(t, paths)| {
+            *t -= dt;
+            if *t <= 0.0 {
+                due.extend(paths.drain(..));
+                false
+            } else {
+                true
+            }
+        });
+        for path in due {
+            crate::launch(&path);
         }
 
         let (ox, oy) = self.origin;
@@ -377,34 +413,57 @@ impl Ui {
                 unsafe { ShowWindow(p.hwnd, SW_HIDE) };
                 continue;
             }
-            // Pink: fly to screen center. Yellow: drop out of the taskbar. Green: orbit the tray.
-            let (tx, ty) = match p.group {
-                0 => (cx + 120.0 * p.phase.cos(), cy + 120.0 * p.phase.sin()),
-                1 => (ox + p.phase.cos() * 140.0, oy + p.age * 260.0),
-                _ => {
-                    let a = p.phase + p.age * 7.0;
-                    (ox + 70.0 * a.cos(), oy + 70.0 * a.sin())
-                }
-            };
-            // critically-damped spring: smooth, no jitter
-            let (stiff, damp) = (60.0f32, 12.0f32);
             p.hist.push((p.x, p.y));
             if p.hist.len() > HIST {
                 p.hist.remove(0);
             }
-            p.vx += (stiff * (tx - p.x) - damp * p.vx) * dt;
-            p.vy += (stiff * (ty - p.y) - damp * p.vy) * dt;
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-
-            let f = p.age / p.life;
-            let alpha = if f < 0.7 { 1.0 } else { (1.0 - (f - 0.7) / 0.3).max(0.0) };
+            let g = p.group;
+            let mut alpha = 1.0f32;
+            let mut scale = 1.0f32;
+            if g == 0 {
+                // Pink: moves like a real pointer, then presses (click) and fades.
+                let pa = p.path;
+                let t = ((p.age - pa.delay) / pa.dur).clamp(0.0, 1.0);
+                let e = t * t * t * (t * (6.0 * t - 15.0) + 10.0); // minimum-jerk easing
+                let nx = bez(e, pa.sx, pa.c1x, pa.c2x, pa.ex);
+                let ny = bez(e, pa.sy, pa.c1y, pa.c2y, pa.ey);
+                p.vx = (nx - p.x) / dt.max(1e-4);
+                p.vy = (ny - p.y) / dt.max(1e-4);
+                p.x = nx;
+                p.y = ny;
+                let since_click = p.age - (pa.delay + pa.dur);
+                alpha = if p.age < pa.delay {
+                    0.0
+                } else if since_click < 0.0 {
+                    1.0
+                } else {
+                    (1.0 - (since_click - 0.35) / 0.4).clamp(0.0, 1.0)
+                };
+                if (0.0..0.2).contains(&since_click) {
+                    scale = 1.0 - 0.2 * (PI * since_click / 0.2).sin(); // press in, spring back
+                }
+            } else {
+                // Yellow: drop from the taskbar. Green: orbit the tray. Both use a spring.
+                let (tx, ty) = if g == 1 {
+                    (ox + p.phase.cos() * 140.0, oy + p.age * 260.0)
+                } else {
+                    let a = p.phase + p.age * 7.0;
+                    (ox + 70.0 * a.cos(), oy + 70.0 * a.sin())
+                };
+                let (stiff, damp) = (60.0f32, 12.0f32);
+                p.vx += (stiff * (tx - p.x) - damp * p.vx) * dt;
+                p.vy += (stiff * (ty - p.y) - damp * p.vy) * dt;
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+                let f = p.age / p.life;
+                alpha = if f < 0.7 { 1.0 } else { (1.0 - (f - 0.7) / 0.3).max(0.0) };
+            }
             // Motion blur: the faster the cursor, the longer its ghost trail.
             let speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
             let blur = ((speed - 80.0) / 400.0).clamp(0.0, 1.0);
-            let g = p.group;
-            unsafe { render(p, &sprites[g], alpha, blur) };
+            unsafe { render(p, &sprites[g], alpha, blur, scale) };
         }
+        let _ = (cx, cy);
         if !keep {
             unsafe { PostQuitMessage(0) };
         }
@@ -424,11 +483,15 @@ pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<F
 
         let sdc = GetDC(null_mut());
         let icon = make_icon(sdc);
-        let sprites = [sprite(SZ, PINK), sprite(SZ, YELLOW), sprite(SZ, GREEN)];
+        let sprites = [
+            load(include_bytes!("../assets/pink_16.bin")),
+            load(include_bytes!("../assets/yellow_16.bin")),
+            load(include_bytes!("../assets/green_16.bin")),
+        ];
 
         let mut parts = Vec::new();
         for g in 0..3usize {
-            for _ in 0..N {
+            for k in 0..N {
                 let hwnd = CreateWindowExW(WS_EX_FLAGS, cls.as_ptr(), null(), WS_POPUP, 0, 0, TRAIL, TRAIL, null_mut(), null_mut(), inst, null_mut());
                 let dc = CreateCompatibleDC(sdc);
                 let mut bits: *mut c_void = null_mut();
@@ -446,6 +509,9 @@ pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<F
                     life: 0.0,
                     alive: false,
                     hist: Vec::new(),
+                    side: (k as f32 - 2.5) * 18.0,
+                    shown: false,
+                    path: Path::default(),
                     dc,
                     bits: bits as *mut u32,
                 });
@@ -462,6 +528,8 @@ pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<F
                 handler,
                 main,
                 sprites,
+                pending: Vec::new(),
+                screen: (0.0, 0.0),
                 parts,
                 origin: (0.0, 0.0),
                 center: (0.0, 0.0),
