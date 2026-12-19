@@ -23,8 +23,7 @@ pub struct Settings {
     pub yellow_rgb: [u8; 3],
     pub green_rgb: [u8; 3],
     pub wake_word: bool,  // false = always listening, no wake word needed
-    pub language: String, // "auto" | "en" | "bn"
-    pub model: String,    // "tiny" | "base" | "small"
+    pub model: String,    // "tiny.en" (fastest) | "base.en" (more accurate)
     pub start_with_windows: bool,
 }
 
@@ -43,8 +42,7 @@ impl Default for Settings {
             yellow_rgb: [255, 216, 74],
             green_rgb: [61, 224, 74],
             wake_word: false,
-            language: "auto".into(),
-            model: "small".into(),
+            model: "tiny.en".into(),
             start_with_windows: false,
         }
     }

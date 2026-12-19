@@ -1,7 +1,7 @@
-"""MamaBots brain. Silent: always listening, understands, acts. Never talks back.
+"""MamaBots brain. Silent: always listening, understands English, acts. Never talks back.
 
-microphone -> voice segments -> faster-whisper (offline, includes Bangla) -> command grammar -> action.
-Animations go to the Rust overlay over localhost. Settings come from settings.json (set in the dashboard).
+microphone -> voice segments -> faster-whisper (English model) -> command grammar -> action.
+Animations go to the Rust overlay over localhost. Settings come from settings.json (dashboard).
 """
 import ctypes
 import difflib
@@ -24,40 +24,38 @@ try:
 except Exception:
     pass
 
+user32 = ctypes.windll.user32
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("APPDATA", str(HERE))) / "MamaBots"
 DATA.mkdir(parents=True, exist_ok=True)
-CFG_PATH = DATA / "config.json"          # apps and tags
+CFG_PATH = DATA / "config.json"          # consent, apps, tags
 SETTINGS_PATH = DATA / "settings.json"   # written by the dashboard
 LOG_PATH = DATA / "log.txt"
 PORT = 47831
 NO_WINDOW = 0x08000000
 SAMPLE, BLOCK = 16000, 480               # 30 ms blocks
+WM_CLOSE = 0x0010
 
-WAKE_RE = re.compile(r"^\s*(hey\s+)?(mama\s*bot|mamabot|mama|মামাবট|মামা|হে মামা)[\s,.!?:-]*", re.IGNORECASE)
-OPEN_WORDS = {"open", "launch", "start", "run", "খোলো", "খোল", "খুলো", "খুল", "চালাও", "চালু",
-              "khulo", "kholo", "khul", "chalu"}
-FILLERS = {"করো", "কর", "koro", "kor", "দাও", "dao", "please", "plz", "pls", "can", "you", "could",
-           "would", "ok", "okay", "hey", "একটু", "একটা", "now", "এখন", "the", "to", "my"}
-FIXES = {  # common mis-hearings and Bangla/Banglish names
-    "crome": "chrome", "krom": "chrome", "kroom": "chrome", "ক্রোম": "chrome", "গুগল ক্রোম": "chrome",
-    "yt": "youtube", "you tube": "youtube", "utube": "youtube", "ইউটিউব": "youtube",
-    "ফায়ারফক্স": "firefox", "fire fox": "firefox",
-    "vs code": "visual studio code", "vscode": "visual studio code", "ভিএস কোড": "visual studio code",
-    "নোটপ্যাড": "notepad", "ক্যালকুলেটর": "calculator", "calc": "calculator",
-    "গুগল": "google", "জিমেইল": "gmail", "ফেসবুক": "facebook",
-}
+WAKE_RE = re.compile(r"^\s*(hey\s+)?mama(\s*bot)?[\s,.!?:-]*", re.IGNORECASE)
+OPEN_WORDS = {"open", "launch", "start", "run"}
+CLOSE_WORDS = {"close", "shut"}
+PRONOUNS = {"this", "that", "it", "these", "those"}
+FILLERS = {"please", "plz", "pls", "can", "you", "could", "would", "ok", "okay", "hey", "now",
+           "the", "my", "a", "an", "up", "for", "me"}
+FIXES = {"crome": "chrome", "krom": "chrome", "kroom": "chrome", "yt": "youtube", "you tube": "youtube",
+         "utube": "youtube", "fire fox": "firefox", "vs code": "visual studio code", "vscode": "visual studio code",
+         "calc": "calculator", "g mail": "gmail", "face book": "facebook"}
 WEB = {"youtube": "https://www.youtube.com", "google": "https://www.google.com",
        "gmail": "https://mail.google.com", "facebook": "https://www.facebook.com"}
 POWER = [  # order matters: "cancel shutdown" before "shutdown"
-    ("cancel", ["cancel shutdown", "abort shutdown", "শাটডাউন বাতিল"]),
-    ("shutdown", ["shut down", "shutdown", "power off", "কম্পিউটার বন্ধ"]),
-    ("restart", ["restart", "reboot", "রিস্টার্ট"]),
-    ("sleep", ["go to sleep", "sleep mode", "ঘুমাও"]),
-    ("lock", ["lock my computer", "lock computer", "লক করো"]),
+    ("cancel", ["cancel shutdown", "abort shutdown"]),
+    ("shutdown", ["shut down", "shutdown", "power off", "turn off my computer"]),
+    ("restart", ["restart", "reboot"]),
+    ("sleep", ["go to sleep", "sleep mode"]),
+    ("lock", ["lock my computer", "lock computer", "lock the computer"]),
 ]
 QUIT_PHRASES = ["stop listening", "quit mamabots", "exit mamabots", "mama stop"]
-HALLUCINATIONS = {"thank you", "thanks for watching", "you", "bye", "subscribe", "okay", "ok", "thanks"}
+HALLUCINATIONS = {"thank you", "thanks for watching", "you", "bye", "subscribe", "okay", "ok", "thanks", "so"}
 
 
 def log(msg):
@@ -161,13 +159,57 @@ def find_taskbar_button(name):
     return None
 
 
-def real_click(x, y):
-    u = ctypes.windll.user32
-    u.SetCursorPos(int(x), int(y))
-    time.sleep(0.05)
-    u.mouse_event(0x0002, 0, 0, 0, 0)  # left down
-    time.sleep(0.05)
-    u.mouse_event(0x0004, 0, 0, 0, 0)  # left up
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def cursor_point():
+    p = POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    return p.x, p.y
+
+
+def real_click(x, y, double=False):
+    user32.SetCursorPos(int(x), int(y))
+    for _ in range(2 if double else 1):
+        time.sleep(0.05)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # left down
+        time.sleep(0.05)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # left up
+        time.sleep(0.08)
+
+
+def window_titles():
+    found = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def visit(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                found.append((hwnd, buf.value))
+        return True
+
+    user32.EnumWindows(enum_proc(visit), 0)
+    return found
+
+
+def close_by_name(name):
+    words = norm(name).split()
+    hits = [h for h, title in window_titles() if words and all(w in norm(title).split() for w in words)]
+    for h in hits:
+        user32.PostMessageW(h, WM_CLOSE, 0, 0)
+    log(f"close {name}: {len(hits)} window(s)")
+    return len(hits)
+
+
+def close_foreground():
+    hwnd = user32.GetForegroundWindow()
+    if hwnd:
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        log("close foreground window")
 
 
 def launch(kind, obj):
@@ -192,6 +234,21 @@ def run_power(cmd):
         subprocess.Popen(["rundll32", "powrprof.dll,SetSuspendState", "0,1,0"], creationflags=NO_WINDOW)
     elif cmd == "lock":
         subprocess.Popen(["rundll32", "user32.dll,LockWorkStation"], creationflags=NO_WINDOW)
+
+
+def set_autostart(on):
+    import winreg
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                         winreg.KEY_SET_VALUE)
+    try:
+        if on:
+            winreg.SetValueEx(key, "MamaBots", 0, winreg.REG_SZ, f'"{os.environ.get("MAMABOTS_EXE", "")}"')
+        else:
+            winreg.DeleteValue(key, "MamaBots")
+    except FileNotFoundError:
+        pass
+    finally:
+        winreg.CloseKey(key)
 
 
 class Overlay:
@@ -229,19 +286,21 @@ def core_words(t):
     return [w for w in t.split() if w not in FILLERS]
 
 
-def is_open_command(t):
-    """'open chrome', 'chrome open koro', 'please open youtube' count. 'I was reading about open source' does not."""
-    core = core_words(t)
-    return 1 <= len(core) <= 12 and (core[0] in OPEN_WORDS or core[-1] in OPEN_WORDS)
-
-
-def open_steps(text, cfg):
-    steps = []
-    for part in re.split(r",|;|\band\b|এবং", text.lower()):
-        name = " ".join(w for w in norm(part).split() if w not in OPEN_WORDS and w not in FILLERS)
+def split_targets(text):
+    parts = re.split(r",|;|\band\b", text.lower())
+    out = []
+    for part in parts:
+        name = " ".join(w for w in norm(part).split() if w not in FILLERS and w not in OPEN_WORDS
+                        and w not in CLOSE_WORDS)
         name = FIXES.get(name, name)
-        if not name:
-            continue
+        if name:
+            out.append(name)
+    return out
+
+
+def open_steps(names, cfg):
+    steps = []
+    for name in names:
         web = WEB.get(name) or cfg.get("aliases", {}).get(name, "")
         if isinstance(web, str) and web.startswith("http"):
             steps.append(("web", web, None))
@@ -266,7 +325,6 @@ def run_steps(steps, overlay):
             overlay.send(f"open {point[0]} {point[1]}")
             time.sleep(1.0)
             real_click(*point)
-            log("clicked taskbar button")
         else:
             overlay.send("open -1 -1")
             time.sleep(0.9)
@@ -281,16 +339,20 @@ def handle(text, cfg, overlay):
         return True
     if any(p in t for p in QUIT_PHRASES):
         return False
-    if len(core_words(t)) <= 6:
+
+    core = core_words(t)
+    if len(core) <= 6:
         for cmd, phrases in POWER:
             if any(p in t for p in phrases):
                 run_power(cmd)
                 overlay.send("power")
                 return True
+
     if "scan apps" in t or "rescan" in t:
         cfg["apps"] = scan_apps()
         save_cfg(cfg)
         return True
+
     m = re.match(r"^tag (.+?) as (.+)$", t)
     if m:
         target = resolve(m.group(1), cfg)
@@ -298,17 +360,49 @@ def handle(text, cfg, overlay):
             cfg.setdefault("aliases", {})[norm(m.group(2))] = target
             save_cfg(cfg)
         return True
-    if is_open_command(t):
-        steps = open_steps(text, cfg)
-        if steps:
-            threading.Thread(target=run_steps, args=(steps, overlay), daemon=True).start()
+
+    if "start with windows" in t or "start on startup" in t:
+        set_autostart(True)
         return True
-    log(f"unknown: {t}")
+    if "dont start with windows" in t or "do not start with windows" in t:
+        set_autostart(False)
+        return True
+
+    # "open X" / "X open" / "close X" / "X close", with the verb at either edge of a short phrase
+    verb = None
+    if core and len(core) <= 12:
+        if core[0] in OPEN_WORDS | CLOSE_WORDS:
+            verb = core[0]
+        elif core[-1] in OPEN_WORDS | CLOSE_WORDS:
+            verb = core[-1]
+    if verb is None:
+        log(f"unknown: {t}")
+        return True
+
+    rest = " ".join(w for w in core if w != verb)
+    pointer_target = rest in PRONOUNS or rest == ""
+    if verb in CLOSE_WORDS:
+        if pointer_target:
+            close_foreground()
+        else:
+            for name in split_targets(rest):
+                close_by_name(name)
+        return True
+
+    # open
+    if pointer_target:  # "open this": double-click whatever is under the mouse
+        x, y = cursor_point()
+        overlay.send(f"open {x} {y}")
+        time.sleep(1.0)
+        real_click(x, y, double=True)
+        return True
+    steps = open_steps(split_targets(rest), cfg)
+    if steps:
+        threading.Thread(target=run_steps, args=(steps, overlay), daemon=True).start()
     return True
 
 
 def strip_wake(raw, wake_required):
-    """Returns (command text, accepted?)."""
     m = WAKE_RE.match(raw)
     if m:
         return raw[m.end():], True
@@ -328,7 +422,8 @@ class Ears:
     def utterances(self):
         import sounddevice as sd
         buf, speaking, silence = [], False, 0.0
-        with sd.InputStream(samplerate=SAMPLE, channels=1, dtype="float32", blocksize=BLOCK, callback=self._callback):
+        with sd.InputStream(samplerate=SAMPLE, channels=1, dtype="float32", blocksize=BLOCK,
+                            callback=self._callback):
             while True:
                 block = self.q.get()
                 rms = float(np.sqrt(np.mean(block ** 2)) + 1e-9)
@@ -342,16 +437,16 @@ class Ears:
                 buf.append(block)
                 silence = silence + BLOCK / SAMPLE if rms < thr else 0.0
                 length = len(buf) * BLOCK / SAMPLE
-                if silence >= 0.6 or length >= 12.0:
+                if silence >= 0.45 or length >= 10.0:  # short pause ends a phrase: faster response
                     speaking = False
-                    if length >= 0.4:
+                    if length >= 0.3:
                         yield np.concatenate(buf)
                     buf = []
 
 
-def transcribe(model, audio, language):
-    segments, _ = model.transcribe(audio, language=language, beam_size=3, vad_filter=True,
-                                   condition_on_previous_text=False)
+def transcribe(model, audio):
+    segments, _ = model.transcribe(audio, language="en", beam_size=1, vad_filter=True,
+                                   condition_on_previous_text=False, without_timestamps=True)
     parts, scores = [], []
     for seg in segments:
         parts.append(seg.text)
@@ -364,7 +459,7 @@ def transcribe(model, audio, language):
 def consent(cfg):
     if cfg.get("consent"):
         return True
-    ans = ctypes.windll.user32.MessageBoxW(
+    ans = user32.MessageBoxW(
         0, "MamaBots wants to scan your Start Menu and Desktop shortcuts so it can open your apps. Allow?",
         "MamaBots", 0x04 | 0x20)
     if ans != 6:  # IDYES
@@ -383,26 +478,23 @@ def main():
     from faster_whisper import WhisperModel
 
     st = read_settings()
-    live = {"wake": st.get("wake_word", False), "lang": st.get("language", "auto"), "model": st.get("model", "small")}
+    live = {"wake": st.get("wake_word", False), "model": st.get("model", "tiny.en")}
     stamp = settings_mtime()
     model = WhisperModel(live["model"], device="cpu", compute_type="int8")
     log(f"ready: model={live['model']}")
-    ears = Ears()
     try:
-        for audio in ears.utterances():
+        for audio in Ears().utterances():
             now_stamp = settings_mtime()
             if now_stamp != stamp:  # dashboard changed something: apply it without a restart
                 stamp = now_stamp
                 st = read_settings()
                 live["wake"] = st.get("wake_word", False)
-                live["lang"] = st.get("language", "auto")
-                if st.get("model", "small") != live["model"]:
-                    live["model"] = st.get("model", "small")
+                if st.get("model", "tiny.en") != live["model"]:
+                    live["model"] = st.get("model", "tiny.en")
                     model = WhisperModel(live["model"], device="cpu", compute_type="int8")
                     log(f"model changed: {live['model']}")
-            language = None if live["lang"] in (None, "", "auto") else live["lang"]
             try:
-                raw = transcribe(model, audio, language)
+                raw = transcribe(model, audio)
             except Exception as e:
                 log(f"transcribe error: {e}")
                 continue
@@ -411,9 +503,7 @@ def main():
             log(f"heard: {raw}")
             overlay.send("listen")
             text, accepted = strip_wake(raw, live["wake"])
-            if not accepted:
-                continue
-            if handle(text, cfg, overlay) is False:
+            if accepted and handle(text, cfg, overlay) is False:
                 break
     finally:
         overlay.send("quit")

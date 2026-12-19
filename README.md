@@ -27,6 +27,7 @@ Every push to `main` also creates a build under the **Actions** tab (artifact `M
 Windows SmartScreen may warn about an unsigned app: click "More info" > "Run anyway".
 
 ## How to use
+English only. Commands: "open Chrome", "open YouTube and Chrome", "close this", "close Chrome", "open this" (double-clicks what is under the mouse), "shut down", "go to sleep", "lock computer", "stop listening".
 Just talk. Say "Mama, open chrome", "mama open youtube and chrome", "mama shut down".
 MamaBots is always listening and never talks back. No Ctrl tricks needed.
 Open the dashboard from the tray icon (right-click > Open dashboard) to change colors, size, speed, counts, and listening options.
