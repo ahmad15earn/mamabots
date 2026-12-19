@@ -30,6 +30,8 @@ const SPR: i32 = 16; // cursor size in pixels, about a normal mouse pointer
 const N: usize = 6; // cursors per character
 const TRAIL: i32 = 48; // window size, leaves room for motion-blur ghosts
 const HIST: usize = 5; // past positions kept per cursor
+const RIPPLE: i32 = 96; // click ripple window size
+const HOVER: f32 = 0.12; // pause on target before the click
 
 #[repr(C)] #[derive(Clone, Copy)] struct Pt { x: i32, y: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Sz { cx: i32, cy: i32 }
@@ -105,6 +107,12 @@ pub struct Ui {
     sprites: [Vec<u32>; 3], // pink, yellow, green pixels
     pending: Vec<(f32, Vec<String>)>, // app launches waiting for the swarm to arrive
     screen: (f32, f32),
+    ripple: H,
+    ripple_dc: H,
+    ripple_bits: *mut u32,
+    ripple_wait: f32,
+    ripple_t: f32,
+    ripple_pos: (f32, f32),
     parts: Vec<P>,
     origin: (f32, f32), // tray icon center
     center: (f32, f32), // screen center
@@ -296,6 +304,34 @@ extern "system" fn wndproc(h: H, m: u32, wp: usize, lp: isize) -> isize {
 }
 
 impl Ui {
+    /// Expanding pink ring at the click point: the visual "click" that the real pointer makes.
+    fn draw_ripple(&self, t: f32) {
+        unsafe {
+            let buf = std::slice::from_raw_parts_mut(self.ripple_bits, (RIPPLE * RIPPLE) as usize);
+            buf.fill(0);
+            let c = RIPPLE as f32 / 2.0;
+            let r = 6.0 + 30.0 * t;
+            let fade = (1.0 - t).max(0.0);
+            for y in 0..RIPPLE {
+                for x in 0..RIPPLE {
+                    let dx = x as f32 + 0.5 - c;
+                    let dy = y as f32 + 0.5 - c;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let k = (1.0 - (d - r).abs() / 1.6).max(0.0) * fade;
+                    if k > 0.0 {
+                        let a = (255.0 * k) as u32;
+                        // premultiplied pink (255, 111, 181)
+                        buf[(y * RIPPLE + x) as usize] = (a << 24) | (a << 16) | ((111 * a / 255) << 8) | (181 * a / 255);
+                    }
+                }
+            }
+            let pos = Pt { x: self.ripple_pos.0 as i32 - RIPPLE / 2, y: self.ripple_pos.1 as i32 - RIPPLE / 2 };
+            let sz = Sz { cx: RIPPLE, cy: RIPPLE };
+            let b = Blend { op: 0, flags: 0, alpha: 255, fmt: 1 };
+            UpdateLayeredWindow(self.ripple, null_mut(), &pos, &sz, self.ripple_dc, &Pt { x: 0, y: 0 }, 0, &b, ULW_ALPHA);
+        }
+    }
+
     /// Start one character's swarm. Pink pointers travel like a real mouse from the bottom of the
     /// screen to a click point. Yellow and green start at the tray icon.
     /// Returns when the lead pink pointer clicks (0 for other groups).
@@ -340,13 +376,13 @@ impl Ui {
                     delay: i as f32 * 0.05,
                     dur,
                 };
-                p.life = p.path.delay + dur + 0.9;
+                p.life = p.path.delay + dur + HOVER + 0.9;
                 p.x = sx;
                 p.y = sy;
                 p.vx = 0.0;
                 p.vy = 0.0;
                 if i == 0 {
-                    lead_click = dur + 0.05;
+                    lead_click = dur + HOVER + 0.05;
                 }
             } else {
                 let a2 = a;
@@ -375,6 +411,8 @@ impl Ui {
                 Some(Fx::Open(paths)) => {
                     let click_at = self.spawn(0);
                     self.pending.push((click_at, paths)); // launch when the lead pointer clicks
+                    self.ripple_wait = click_at;
+                    self.ripple_pos = (self.center.0 - 25.0, self.center.1); // lead pointer's end point
                 }
                 Some(Fx::Power) => {
                     self.spawn(1);
@@ -386,6 +424,22 @@ impl Ui {
             }
             if !k {
                 keep = false;
+            }
+        }
+
+        if self.ripple_wait > 0.0 {
+            self.ripple_wait -= dt;
+            if self.ripple_wait <= 0.0 {
+                self.ripple_t = 0.0;
+                unsafe { ShowWindow(self.ripple, SW_SHOWNOACTIVATE) };
+            }
+        } else if self.ripple_t >= 0.0 {
+            self.ripple_t += dt / 0.55;
+            if self.ripple_t >= 1.0 {
+                self.ripple_t = -1.0;
+                unsafe { ShowWindow(self.ripple, SW_HIDE) };
+            } else {
+                self.draw_ripple(self.ripple_t);
             }
         }
 
@@ -431,7 +485,7 @@ impl Ui {
                 p.vy = (ny - p.y) / dt.max(1e-4);
                 p.x = nx;
                 p.y = ny;
-                let since_click = p.age - (pa.delay + pa.dur);
+                let since_click = p.age - (pa.delay + pa.dur + HOVER);
                 alpha = if p.age < pa.delay {
                     0.0
                 } else if since_click < 0.0 {
@@ -517,6 +571,11 @@ pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<F
                 });
             }
         }
+        let ripple = CreateWindowExW(WS_EX_FLAGS, cls.as_ptr(), null(), WS_POPUP, 0, 0, RIPPLE, RIPPLE, null_mut(), null_mut(), inst, null_mut());
+        let ripple_dc = CreateCompatibleDC(sdc);
+        let mut rbits: *mut c_void = null_mut();
+        let rbmp = blank_dib(sdc, RIPPLE, RIPPLE, &mut rbits);
+        SelectObject(ripple_dc, rbmp);
         ReleaseDC(null_mut(), sdc);
 
         let nid = make_nid(main, icon);
@@ -530,6 +589,12 @@ pub fn run(rx: Receiver<String>, handler: Box<dyn FnMut(&str) -> (bool, Option<F
                 sprites,
                 pending: Vec::new(),
                 screen: (0.0, 0.0),
+                ripple,
+                ripple_dc,
+                ripple_bits: rbits as *mut u32,
+                ripple_wait: 0.0,
+                ripple_t: -1.0,
+                ripple_pos: (0.0, 0.0),
                 parts,
                 origin: (0.0, 0.0),
                 center: (0.0, 0.0),

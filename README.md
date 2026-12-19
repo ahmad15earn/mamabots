@@ -3,7 +3,7 @@
 Background voice control for Windows, in Rust. A tray icon sits in the notification area (near the clock). Voice commands make little cursor characters fly out of it.
 
 ## Animations
-- Pink pointers move like a real mouse, from the bottom of the screen to a click point, press in, and the app opens on the click.
+- Pink pointers move like a real mouse, from the bottom of the screen to a click point, press in, and the pointer hovers on the target, a pink ripple marks the click, and the app opens.
 - Yellow cursors drop out of the taskbar on shutdown, restart, sleep, or lock.
 - Green cursors orbit the tray icon every time a phrase is heard.
 
